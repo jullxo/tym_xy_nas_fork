@@ -4,9 +4,9 @@
 > Feast (MinIO + Redis) → MLflow tracking & registry (`@champion`) → decoupled batch scoring →
 > Evidently drift monitoring → Prometheus Pushgateway / Postgres → Grafana.
 >
-> **Numbers in the tables below:** regenerate them from your own run with
-> `docker compose exec -T spark-jupyter python scripts/summarize_results.py` and paste the output
-> over the tables marked _(synthetic validation run)_.
+> All numbers below come from the run on the real 200-day Cloudflare R2 dataset
+> (`R2_PREFIX=course-2026/archives`; T0 211,051 rows, 1.55 % positives) on 2026-12-18. Regenerate
+> them with `docker compose exec -T spark-jupyter python scripts/summarize_results.py`.
 
 ---
 
@@ -114,12 +114,20 @@ flowchart LR
   `infer_signature(...)` + input example. The parent run `train_and_gate` stores
   `candidate_comparison.json` and `champion_gate_decision.json`.
 
-_(synthetic validation run — `make seed-data-synthetic`, 19.5 % churn; replace with real-data output)_
+Split on real data (identical to `SANITY_CHECKS.md`): train 158,434 rows / 2,246 positives
+(1.42 %, 84 churned employees); validation 52,617 rows / 1,016 positives (1.93 %, 50 employees).
 
-| Model | Temporal Split Cutoff | Validation ROC-AUC | Validation F1 | Business Profit (EUR) | Promoted to `@champion`? |
-| :--- | :---: | :---: | :---: | :---: | :---: |
-| Logistic Regression (Baseline) | `2026-05-15` | 0.7993 | 0.5002 | 43,251,000 | No |
-| LightGBM (Challenger) | `2026-05-15` | 0.8086 | 0.5037 | 43,664,000 | **Yes (v1)** |
+| Model | Temporal Split Cutoff | Validation ROC-AUC | Validation F1 | Business Profit (EUR) | Threshold | TP / FP | Promoted to `@champion`? |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
+| Logistic Regression (Baseline) | `2026-05-15` | **0.8581** | 0.2080 | 238,000 | 0.80 | 424 / 2,637 | No |
+| LightGBM (Challenger) | `2026-05-15` | 0.7960 | **0.3853** | **3,311,000** | 0.25 | 277 / 145 | **Yes (v1)** |
+
+**Interpretation.** Logistic Regression ranks employees better overall (higher ROC-AUC), but at
+the threshold chosen on the calibration window it flags 3,061 employee-days, of which 2,637 are
+false alarms at €2,000 each, so almost all of the €5.5 M saved on its 424 true positives is spent
+on interventions. LightGBM is far more precise (precision 66 % vs 14 %, just above the 13.3 %
+break-even for LR), so it earns ~14× more. ROC-AUC alone would have picked the wrong model; the
+promotion gate therefore uses Business Profit as the primary metric.
 
 - **Promotion Gate Logic:**
   1. Both families are trained. The one with the higher validation `business_profit_eur`
@@ -169,32 +177,42 @@ counts as drifted when PSI > 0.1. `mlops_dataset_drift_detected = 1` when **any*
 their own. Grafana's provisioned alerts: **Dataset Drift Detected** (`max(mlops_dataset_drift_detected) > 0`)
 and **Upstream eNPS Missing Values Spike** (`mlops_missing_value_ratio{feature="enps_score"} > 0.05`).
 
-_(synthetic validation run — replace with real-data output; real-data references from
-`SANITY_CHECKS.md`: `daily_hours` PSI ≈ 0.0043 (T1) vs ≈ 4.41 (T2), eNPS NULL 0 % vs 15 %)_
+| Batch | Dataset Drift Detected | Drifted Features Share | Prediction Drift PSI | `enps_score` Missing Ratio | Mean `daily_hours` | Mean Predicted Churn Prob | `daily_hours` PSI | Max input PSI |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
+| `T1_normal` | No (**STABLE**) | 0.118 (2/17) | 0.0685 | 0.000 | 5.28 | 0.0076 | 0.0043 | 0.705 (`months_since_promotion`) |
+| `T2_drift` | **Yes (DRIFT ALERT)** | 0.235 (4/17) | **0.3225** | **0.150** | **7.40** | 0.0053 | **4.4115** | 4.4115 (`daily_hours`) |
 
-| Batch | Dataset Drift Detected | Drifted Features Share | Prediction Drift PSI | `enps_score` Missing Ratio | Mean `daily_hours` | Mean Predicted Churn Prob |
-| :--- | :---: | :---: | :---: | :---: | :---: | :---: |
-| `T1_normal` | No (STABLE) | 0.059 (1/17) | 0.0103 | 0.000 | 8.04 | 0.4207 |
-| `T2_drift` | **Yes** | 0.176 (3/17) | 0.9718 | 0.150 | 11.28 | 0.6501 |
+- Drifted columns (PSI > 0.1): T1 = `months_since_promotion` (0.705), `tenure_years` (0.233);
+  T2 = the same two + `daily_hours` (4.41) + `prediction_proba` (0.32).
+- Drift reasons logged for T2: `prediction PSI 0.322 >= 0.2; daily_hours PSI 4.411 >= 1.0`.
+  T1 triggers no rule (the two calendar features are excluded from the severe-shift rule).
+- `enps_score` PSI stays ≈ 0.01 in both batches although 15 % of T2 values are NULL.
+- Grafana: T1 shows **STABLE** with no firing alert. After T2 both provisioned rules
+  (*Dataset Drift Detected*, *Upstream eNPS Missing Values Spike*) are **Firing**.
 
 ### Incident diagnosis: `T2_drift`
 
-1. **Covariate shift — `daily_hours` +40 %.** PSI explodes (≈ 6.5 synthetic / ≈ 4.4 real) and the
-   batch mean jumps (real: 5.28 → 7.40 h). The rolling features built on it
-   (`avg_daily_hours_7d/30d`, `overtime_days_7d`) shift with it. Because workload and overtime are
-   churn drivers in the model, `prediction_proba` drifts too (prediction PSI ≥ 0.2, mean predicted
-   probability and flag rate jump; synthetic: 44.6 % → 80.4 % of rows flagged). This is the most
-   expensive failure mode: every false flag costs €2,000.
+1. **Covariate shift — `daily_hours` +40 %.** PSI jumps from 0.004 to 4.41 and the batch mean
+   from 5.28 to 7.40 h. The rolling features built on it (`avg_daily_hours_7d/30d`,
+   `overtime_days_7d`) shift with it. The model's output moves too (prediction PSI 0.32), but
+   **downwards**: mean predicted churn probability falls from 0.0076 to 0.0053. In the training
+   data, employees who are about to leave log fewer hours (disengagement, leave, notice period),
+   so the model reads "more hours" as "less churn risk". A batch where everybody suddenly logs
+   +40 % looks healthier than it is, and real churners get pushed below the threshold. This is
+   the dangerous direction: a silent rise in false negatives, each a missed €13,000 saving, with
+   no error anywhere in the pipeline.
 2. **Upstream data-quality bug — 15 % NULL `enps_score`** (3,117 rows on real data, 0 in T0/T1).
-   The eNPS *distribution* of the non-null values barely moves (PSI ≈ 0.001), so a pure
+   The eNPS *distribution* of the non-null values barely moves (PSI ≈ 0.01), so a pure
    drift check would miss it. Only the missing-value metric catches it, and it fires the separate
    DQ alert.
 3. **Why inference does not crash on T2.** The median `SimpleImputer` inside the registered
    pipeline silently fills the NULLs with the training median, and tree/linear models accept any
-   numeric range. The batch "succeeds" but produces systematically shifted scores. This silent
+   numeric range. `03_batch_inference.py` only logs a warning (`enps_score has 15.0% NULLs`). The
+   batch "succeeds" but produces systematically shifted scores. This silent
    degradation is why input/prediction monitoring is needed while ground truth arrives only 30 days later.
-4. **Natural drift in T1** (`months_since_promotion`, `tenure_years`) is expected calendar ageing,
-   not an incident.
+4. **Natural drift in T1** (`months_since_promotion` PSI 0.71, `tenure_years` 0.23) is expected
+   calendar ageing (both grow with the snapshot date between Jan–Jun and July), not an incident.
+   It is reported but cannot trigger the alarm on its own.
 
 ### Remediation
 
@@ -205,8 +223,8 @@ _(synthetic validation run — replace with real-data output; real-data referenc
 - Check the `daily_hours` source (timesheet duplication, unit/aggregation change such as
   counting weekends or double-booking). If the shift is real (e.g. a crunch period), collect labels
   and retrain on recent data. The champion gate then decides whether the new model is promoted.
-- Until resolved, suppress automated retention actions for the drifted batch (or raise the
-  threshold) to avoid paying €2,000 per false flag.
+- Until resolved, do not trust the T2 scores. The model under-flags, so a low churn list is not
+  good news. Fall back to the last trusted batch or a manual HR review instead of acting on it.
 - Long term: store inference features in Feast (push source) to reuse exact history for the
   rolling windows, and schedule `make infer && make monitor` per batch (e.g. Airflow/cron).
 
