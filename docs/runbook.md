@@ -57,22 +57,43 @@ make seed-data-synthetic
 ## 3. Running Milestones 1–4
 
 ```bash
-# Milestone 1: Compute PySpark features & materialize Feast (MinIO + Redis)
-make build-features
+# Milestone 1: PySpark rolling features -> MinIO, feast apply, materialize Redis, PIT + online checks
+make build-features            # log ends with "PIT check OK" and "Online features for EMP_0001"
 
-# Milestone 2: Train & register @champion model in MLflow
-make train
+# Milestone 2: Feast PIT training frame, LR vs LightGBM, MLflow logging, @champion gate
+make train                     # "PROMOTED lightgbm (v1) to @champion" or "Champion vN kept"
 
-# Milestone 3: Score T1_normal and T2_drift via models:/corptech_employee_churn@champion
+# Milestone 3: score T0 (drift reference), T1_normal and T2_drift via models:/...@champion
 make infer
 
-# Milestone 4: Run Evidently AI drift checks -> Prometheus Pushgateway & Postgres
-make monitor
+# Milestone 4: Evidently -> Pushgateway + Postgres (screenshot workflow below)
+make reset-monitoring
+make monitor-t1                # -> Grafana shows STABLE, no alert firing  (screenshot 1)
+make monitor-t2                # -> DRIFT ALERT + eNPS missing spike firing (screenshot 2)
+
+# Result tables for docs/architecture.md
+docker compose exec -T spark-jupyter python scripts/summarize_results.py
 ```
 
-*(On Windows without GNU `make`, substitute `.\scripts\run.ps1 -Task <task>`.)*
+*(On Windows without GNU `make`, substitute `.\scripts\run.ps1 -Task <task>`, e.g.
+`-Task monitor-t1`.)*
 
----
+The experiment notebook `notebooks/sandbox.ipynb` (JupyterLab `http://localhost:8888`) runs
+after `make build-features`; it logs to the separate MLflow experiment
+`corptech-employee-churn-sandbox`.
+
+### Grafana screenshots (Milestone 4 deliverable)
+
+1. Open `http://localhost:3000` (`admin`/`admin`) → Dashboards → *MLOps Monitoring* →
+   **CorpTech Churn MLOps — Drift & Data Quality Monitor**.
+2. After `make reset-monitoring && make monitor-t1`: status stat = **STABLE**, low PSI,
+   Alerting → Alert rules shows both rules *Normal*. Save as `docs/images/grafana_T1_normal.png`.
+3. After `make monitor-t2`, wait ~30 s (rule interval 10 s + Prometheus scrape): **DRIFT ALERT**,
+   `enps_score` missing gauge 0.15, both rules *Firing*. Save `docs/images/grafana_T2_drift.png`
+   and `docs/images/grafana_alerts_firing.png`.
+
+The alert rules use `max(...)` over all pushed batches, so once T2 is in Pushgateway the alerts
+fire regardless of T1. Use `make reset-monitoring` to start clean.
 
 ## 4. Service Endpoints & Default Credentials
 
@@ -103,4 +124,26 @@ make lint
 docker compose logs -f grafana mlflow
 ```
 
-<!-- TODO (Student): Add notes on any port conflicts, Feast S3 registry debugging, or Grafana alert reload steps you encountered. -->
+### Verification queries
+
+```bash
+curl -fsS http://localhost:9091/metrics | grep mlops_          # Pushgateway gauges per batch
+docker compose exec -T postgres psql -U mlops -d mlops_monitoring -c \
+  "SELECT batch_name, model_version, dataset_drift_detected, round(max_feature_psi::numeric,3) AS max_psi, round(enps_missing_ratio::numeric,3) AS enps_null, evaluated_at FROM drift_runs ORDER BY id;"
+docker compose exec -T spark-jupyter feast -c feature_repo feature-views list
+```
+
+### Troubleshooting notes
+
+| Symptom | Cause | Fix |
+| :--- | :--- | :--- |
+| `make train` killed / container OOM during `get_historical_features` | Feast `file` offline store does the PIT join as a per-key merge (≈ employees × days² rows) | Already handled: `src/common/feast_utils.py` joins in batches of 150 employees. Lower `employees_per_chunk` if Docker Desktop has < 6 GB RAM. |
+| `MlflowException: ... untrusted types ... numpy.dtype` when logging the model | MLflow 3 saves sklearn models with secure `skops` | `02_train_model.py` passes `skops_trusted_types` computed from our own trained pipeline. |
+| `models:/corptech_employee_churn@champion` not found in `make infer` | `make train` has not promoted a model yet | Run `make train`; check MLflow UI → Models → alias `champion`. |
+| `Registry file not found` / Feast cannot reach S3 | MinIO not up or `FEAST_S3_ENDPOINT_URL` missing | `docker compose ps` (`minio-init` must exit 0); the endpoint is set in `docker-compose.yml`. |
+| Grafana T1 screenshot already shows **DRIFT** | T2 metrics still in Pushgateway (alerts use `max()` across batches) | `make reset-monitoring && make monitor-t1`, wait ~30 s. |
+| Grafana alert does not fire after `monitor-t2` | Rule interval 10 s + scrape interval | Wait 30–60 s, refresh *Alerting → Alert rules*; check `http://localhost:9090` for `mlops_dataset_drift_detected`. |
+| Prediction drift PSI = 0 | `data/predictions_T0_reference.parquet` missing | Run the full `make infer` (it scores T0 first). |
+| `ModuleNotFoundError: distutils` when running PySpark locally | PySpark 3.5 + Python 3.12 | Use Python 3.11 (the Docker image) or the container. |
+| Spark `toPandas()` Arrow errors on Java 21 | Arrow needs extra JVM flags on newer JDKs | Scripts avoid `toPandas()` (Spark writes Parquet, pandas reads it). Docker uses Java 17. |
+| Port already in use (5432, 5000, 3000 …) | Local services | Change the `*_PORT` values in `.env` (only host ports change). |
